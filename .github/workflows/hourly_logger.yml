@@ -1,0 +1,43 @@
+name: Hourly AH Price Logger
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  log-prices:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Download existing history DB
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release download data-latest -p "market_history.db.gz" --clobber 2>/dev/null; then
+            gh release download data-latest -p "market_history_backup.db.gz" --clobber 2>/dev/null && mv market_history_backup.db.gz market_history.db.gz || true
+          fi
+
+      - name: Fetch ahprice CSV and append to SQLite
+        run: python log_prices.py
+
+      - name: Publish updated history DB to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view data-latest >/dev/null 2>&1; then
+            gh release create data-latest --title "Rolling AH Price History" --notes "Auto-updated hourly US Normal Alliance SQLite database."
+          fi
+          gh release upload data-latest market_history.db.gz --clobber
+          if [ "$(date -u +%H)" = "11" ]; then
+            cp market_history.db.gz market_history_backup.db.gz
+            gh release upload data-latest market_history_backup.db.gz --clobber || true
+          fi
