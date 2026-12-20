@@ -3,7 +3,9 @@ import gzip
 import io
 import shutil
 import sqlite3
+import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -31,29 +33,92 @@ def parse_int(val) -> int | None:
         return None
 
 
-def download_csv_text() -> str:
-    base_url = "https://ahprice.com/api/v1/export/prices.csv"
-    attempts = [
-        {"realm": REALM_SLUG, "faction": FACTION},
-        {"server": f"{REALM_SLUG}|{FACTION.title()}"},
-        {"realm": REALM_SLUG},
+def looks_like_csv(text: str) -> bool:
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return len(lines) > 10 and "," in lines[0] and not lines[0].lstrip().startswith("<")
+
+
+def fetch_with_urllib(url: str) -> tuple[int, dict, str]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/csv,text/plain;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = resp.read().decode("utf-8-sig", errors="replace")
+            return resp.status, dict(resp.headers), body
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", errors="replace")
+        return err.code, dict(err.headers), body
+
+
+def fetch_with_curl(url: str) -> tuple[int, str]:
+    cmd = [
+        "curl",
+        "-sS",
+        "-L",
+        "--max-time",
+        "30",
+        "-H",
+        "Accept: text/csv,text/plain;q=0.9,*/*;q=0.8",
+        "-H",
+        "Accept-Language: en-US,en;q=0.9",
+        "-A",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "-w",
+        "\n__HTTP_CODE__:%{http_code}",
+        url,
     ]
-    headers = {"User-Agent": "Mozilla/5.0 WoWForeverCloudLogger/1.0"}
-    last_err = ""
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    out = res.stdout or ""
+    if "\n__HTTP_CODE__:" in out:
+        body, code_str = out.rsplit("\n__HTTP_CODE__:", 1)
+        code = int(code_str.strip()) if code_str.strip().isdigit() else 0
+        return code, body
+    return 0, res.stderr or out
 
-    for params in attempts:
-        url = f"{base_url}?{urllib.parse.urlencode(params)}"
-        req = urllib.request.Request(url, headers=headers)
+
+def download_csv_text() -> str:
+    params = urllib.parse.urlencode({"realm": REALM_SLUG, "faction": FACTION})
+    url = f"https://ahprice.com/api/v1/export/prices.csv?{params}"
+    delays = (0, 6, 15)
+    last_diag = ""
+
+    for attempt, delay in enumerate(delays, start=1):
+        if delay:
+            print(f"Retrying in {delay}s (attempt {attempt}/{len(delays)})...")
+            time.sleep(delay)
+
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                text = resp.read().decode("utf-8-sig", errors="replace")
-                if resp.status == 200 and len(text) > 500 and "," in text.splitlines()[0]:
-                    return text
-                last_err = f"HTTP {resp.status}: {text[:120]}"
+            code, headers, body = fetch_with_urllib(url)
+            if code == 200 and looks_like_csv(body):
+                print(f"Downloaded CSV via urllib on attempt {attempt} ({len(body):,} bytes)")
+                return body
+            hdr_lower = {k.lower(): v for k, v in headers.items()}
+            diag = (
+                f"urllib HTTP {code} | server={hdr_lower.get('server', '?')} "
+                f"| cf-mitigated={hdr_lower.get('cf-mitigated', 'none')} "
+                f"| retry-after={hdr_lower.get('retry-after', 'none')} "
+                f"| body={body[:220].replace(chr(10), ' ')!r}"
+            )
+            print(diag)
+            last_diag = diag
         except Exception as exc:
-            last_err = str(exc)
+            last_diag = f"urllib exception: {exc}"
+            print(last_diag)
 
-    raise RuntimeError(f"Failed to download ahprice CSV: {last_err}")
+        # Fallback to system curl (HTTP/2 + OpenSSL TLS stack)
+        code, body = fetch_with_curl(url)
+        if code == 200 and looks_like_csv(body):
+            print(f"Downloaded CSV via curl on attempt {attempt} ({len(body):,} bytes)")
+            return body
+        diag = f"curl HTTP {code} | body={body[:220].replace(chr(10), ' ')!r}"
+        print(diag)
+        last_diag = diag
+
+    raise RuntimeError(f"Failed to download ahprice CSV after retries -> {last_diag}")
 
 
 def decompress_existing_db() -> None:
